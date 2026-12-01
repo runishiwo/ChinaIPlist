@@ -71,6 +71,32 @@ def fetch_all(session, urls):
     with ThreadPoolExecutor(max_workers=len(urls)) as pool:
         return list(pool.map(lambda url: fetch_ips(session, url), urls))
 
+def apnic_to_cidrs(lines):
+    """
+    把 APNIC 官方 delegated 统计文件转成 CIDR 行列表（仅 CN 的 allocated/assigned 记录）。
+    格式：apnic|CN|ipv4|起始IP|地址数|日期|状态 / apnic|CN|ipv6|起始IP|前缀长度|日期|状态
+    IPv4 的「地址数」先换算成起止范围再切分 CIDR；IPv6 的数值直接是前缀长度。
+    版本行、汇总行（国家为 *）和非 CN 记录自动跳过。
+    """
+    cidrs = []
+    for line in lines:
+        parts = line.strip().split("|")
+        if len(parts) < 7 or parts[0] != "apnic" or parts[1] != "CN":
+            continue
+        typ, start, value, status = parts[2], parts[3], parts[4], parts[6]
+        if status not in ("allocated", "assigned"):
+            continue
+        try:
+            if typ == "ipv4":
+                first = ipaddress.IPv4Address(start)
+                last = ipaddress.IPv4Address(int(first) + int(value) - 1)
+                cidrs.extend(str(n) for n in ipaddress.summarize_address_range(first, last))
+            elif typ == "ipv6":
+                cidrs.append(str(ipaddress.IPv6Network(f"{start}/{value}", strict=False)))
+        except ValueError:
+            continue
+    return cidrs
+
 def parse_cidr(text):
     """
     解析单行 CIDR，返回规范网段的 netaddr IPNetwork；无法解析返回 None。
@@ -178,6 +204,9 @@ def main():
             failed_sources.append(url)
             print(f"  -> 拉取失败（已自动重试），跳过: {url}")
             continue
+        if "delegated-apnic" in url:
+            # APNIC 官方委派文件不是 CIDR 格式，先转换成 CIDR 行再走统一解析
+            lines = apnic_to_cidrs(lines)
         s4, s6, count, dropped = parse_lines(lines)
         v4_set |= s4
         v6_set |= s6
